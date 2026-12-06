@@ -1,0 +1,18 @@
+# build artifacts
+*.o
+*.out
+*.exe
+__pycache__/
+*.pyc
+# LaTeX build artifacts (keep the .tex source and final .pdf)
+*.aux
+*.log
+*.toc
+*.bbl
+*.blg
+# stray compiled test binaries
+dp_verify
+dp_verify2
+lin_verify
+trail_search
+full_round_search

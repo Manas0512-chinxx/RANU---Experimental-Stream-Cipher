@@ -1,0 +1,733 @@
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\usepackage{authblk}
+
+\lstdefinestyle{cpp}{
+  language=C++,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{blue!60!black},
+  commentstyle=\color{green!40!black},
+  stringstyle=\color{orange},
+  numbers=left, numberstyle=\tiny\color{gray}, numbersep=8pt,
+  breaklines=true, showstringspaces=false, frame=single,
+  tabsize=2, columns=fullflexible
+}
+
+\title{\textbf{RANU: An Experimental ARX Stream Cipher \\ with Wide Word-Level Diffusion} \\
+\large Design, Empirical Evaluation, and Open Problems}
+
+\author[1]{Manas Archana Hemant Sonar}
+\affil[1]{Independent Researcher, Nashik, Maharashtra, India}
+\date{\texttt{manassonar0705@gmail.com} \quad ORCID: \url{https://orcid.org/0009-0002-3728-6746}}
+
+\newcommand{\repourl}{https://github.com/USERNAME/ranu} % <-- EDIT THIS ONE LINE, then recompile twice
+\begin{document}
+\maketitle
+
+\begin{center}
+\small\emph{This work is licensed under a Creative Commons Attribution 4.0 International
+License (CC~BY~4.0).}
+\end{center}
+
+\begin{tcolorbox}[colback=yellow!10,colframe=yellow!50!black,title=Status of this document]
+RANU is an \textbf{experimental, prototype cipher}. \textbf{No part of the analysis in this
+paper has been independently verified} -- every result below was produced by the author.
+This paper documents a design exploration, the empirical, algebraic, and search-based
+testing performed so far, and the specific open problems that remain before a security
+claim would be warranted. RANU \textbf{should not be used to protect real data}, and this
+document should be read as a report of what has and has not been established, not as an
+argument for the construction's security.
+\end{tcolorbox}
+
+\begin{abstract}
+We present RANU, an experimental ARX (Add--Rotate--XOR) stream cipher operating on a
+512-bit state arranged as a $4\times4$ grid of 32-bit words. Each round separates mixing
+into three explicit operations -- a nonlinear ARX layer, a wide linear XOR-diffusion layer
+touching six neighboring words per word, and an explicit permutation -- reaching full
+512-bit differential saturation in two rounds. We report an exact, exhaustive computation
+of the linear diffusion layer's branch number for one to four simultaneously active words
+(2{,}516 configurations via explicit $\mathrm{GF}(2)$ linear algebra, all giving weight 8),
+a proof that the layer is bijective, an exactly-derived and brute-force-verified model of
+the differential probability of modular addition, a disclosed-methodology differential
+trail search cross-validated against the real cipher, partial proven bounds on the best
+single-characteristic differential probability for the first two rounds obtained via an
+SMT solver, an independently derived, brute-force-verified linear-correlation model with a
+direct measurement of two one-round mask pairs, results from the NIST SP~800-22 and PractRand
+statistical test suites, and a verified, benchmarked AVX2 implementation, with all code
+released. We state plainly what this does and does not
+establish: none of it is a proof of security for the full six-round construction, none of
+it has been independently checked, and a closed-form multi-round bound -- of the kind the
+Long Trail Strategy provides for SPARX~\cite{sparx2016} -- remains the central open
+problem. \textbf{RANU is an experimental primitive and must not be used in production
+systems.} We report this analysis to invite cryptanalysis, not to argue for a conclusion
+we have not established.
+\end{abstract}
+
+\section{Introduction}
+
+Most modern ARX (Add--Rotate--XOR) stream ciphers, ChaCha~\cite{bernstein2008chacha}
+foremost among them, achieve diffusion by repeating a single small mixing primitive --
+the quarter-round -- many times, relying on the cumulative effect of repetition rather
+than a dedicated diffusion step. Substitution-permutation networks such as
+AES~\cite{daemen2002aes} instead separate diffusion into its own explicit layer
+(MixColumns, an MDS matrix over $\mathrm{GF}(2^8)$) applied after a nonlinear substitution
+step, and prove security bounds by counting the minimum number of active S-boxes any trail
+must pass through -- the \emph{Wide Trail Strategy}. SPARX~\cite{sparx2016} showed that an
+analogous argument, the \emph{Long Trail Strategy}, can be made for ARX designs: a large
+ARX-based nonlinear component connected by a deliberately sparse, cheap linear layer, with
+a proven bound obtained by counting active components.
+
+RANU explores a different point in the same space: a comparatively light single-pass ARX
+layer connected by a wide, dense linear diffusion layer. This paper reports the design together
+with a body of analysis: exact algebraic results about the linear layer, verified models of
+addition's differential and linear behavior, search-based trail evidence, partial bounds
+proven via an SMT solver, and standard statistical testing. Each analysis tool was checked
+against exhaustive brute force before use and is released with the paper
+(\S\ref{sec:code}); the tools are written to be reusable on other ARX designs. We are explicit
+throughout about the boundary between what is proven, what is strong but non-exhaustive
+evidence, and what remains entirely open.
+
+\subsection{Motivation: tracking divergence as a design signal}
+The design process began from a simple reframing: given two states identical except at a
+single point, how does the difference between them evolve as a function of the number of
+rounds applied? In standard cryptographic terminology this is a \emph{differential trail}
+-- the XOR difference $D(k) = S_A(k) \oplus S_B(k)$ between two computations that started
+identical at $k=0$, tracked over subsequent rounds. We adopted this framing as the primary
+design signal from the start, which motivated the addition of an explicit wide diffusion
+layer rather than relying on repeated ARX rounds alone.
+
+\subsection{Contributions}
+\begin{itemize}[leftmargin=1.5em]
+  \item A concrete ARX construction (\S\ref{sec:construction}) with a three-layer round,
+    fully specified.
+  \item Empirical evaluation (\S\ref{sec:empirical}): differential saturation at round 2,
+    clean output bit bias, throughput across round counts, a basic related-key check, and
+    a verified, benchmarked AVX2 implementation.
+  \item Exact algebraic analysis of the linear diffusion layer (\S\ref{sec:branch}):
+    branch number 8, exhaustively for $k=1..4$ active words, and a proof of bijectivity.
+  \item An exactly-derived, brute-force-verified model of the differential probability of
+    modular addition (\S\ref{sec:dpmodel}), used to build two further, clearly-scoped
+    results: a disclosed-methodology trail search (\S\ref{sec:trailsearch}) and partial
+    bounds proven via an SMT solver (\S\ref{sec:smt}).
+  \item A linear-correlation model for addition, derived and verified like the differential
+    one, with a one-word validation and a direct measurement of two one-round mask pairs
+    (\S\ref{sec:linear}); a predicted-versus-measured gap found there is reported as
+    unexplained.
+  \item Standard statistical testing (\S\ref{sec:stats}): NIST SP~800-22 and PractRand.
+  \item Released code and a one-command verification script (\S\ref{sec:code}).
+  \item An honest positioning against SPARX / the Long Trail
+    Strategy~\cite{sparx2016} (\S\ref{sec:related}), and an explicit list of what remains
+    open (\S\ref{sec:limitations}).
+\end{itemize}
+
+\section{Related Work}\label{sec:related}
+
+\textbf{ARX ciphers.} ChaCha and Salsa20~\cite{bernstein2008chacha} achieve diffusion
+through repeated application of a single quarter-round primitive with no separate
+diffusion layer. Speck and Simon~\cite{speck-simon} are similarly minimal. BLAKE2 and
+Skein~\cite{blake2,skein} use ARX mixing functions together with a permutation of
+message words.
+
+\textbf{Wide Trail Strategy.} AES~\cite{daemen2002aes} separates a nonlinear substitution
+layer from a linear diffusion layer chosen to guarantee a maximal branch number, and
+proves security bounds via active-S-box counting.
+
+\textbf{Long Trail Strategy.} SPARX~\cite{sparx2016} introduced the ARX-native
+counterpart: a large ARX-based nonlinear component connected by a deliberately sparse
+linear layer, with a bound obtained by combining a structural active-component count with
+a computer-verified bound on the best single-component differential and linear
+probability -- to our knowledge the first proven bounds of this kind for an ARX-based
+block cipher. SPARKLE~\cite{sparkle2020}, a NIST Lightweight Cryptography round-2
+finalist, extends this line with an improved ARX component.
+
+\textbf{Addition differential and linear probability.} The differential probability of
+modular addition has a known exact theory~\cite{lipmaa2001}, as does the linear correlation
+of addition~\cite{wallen2003}, and linear trails are conventionally composed with the
+piling-up lemma~\cite{matsui1993}. We re-derive both models independently
+(\S\ref{sec:dpmodel}, \S\ref{sec:linear}) rather than reuse recited formulas, and verify
+each exhaustively against brute force before using it for anything else.
+
+\textbf{Positioning RANU.} SPARX and RANU sit at opposite points along one axis: how much
+diffusion work is done by the nonlinear component versus the linear layer. We make no
+claim of exhaustive novelty in this combination. \textbf{What matters more for this
+paper: SPARX proves a bound; RANU, as of this writing, has partial proven bounds for
+two rounds and strong search evidence beyond that, not a full bound.} Closing that gap is
+the central item of future work (\S\ref{sec:future}).
+
+\section{The RANU Construction}\label{sec:construction}
+
+\subsection{State and parameters}
+RANU operates on sixteen 32-bit words ($512$ bits), arranged as a $4\times4$ toroidal
+grid; word $i$ occupies row $r = \lfloor i/4 \rfloor$, column $c = i \bmod 4$, indices
+modulo 4. The cipher accepts a 256-bit key (8 words), a 96-bit nonce (3 words), and a
+32-bit block counter.
+
+\subsection{Initialization}
+Four distinct constant words (the ASCII string \texttt{"RANU-DIVERGENCE!"}), the eight key
+words, the counter, and the three nonce words:
+\[
+s_{0..3} = \texttt{IV}, \quad s_{4..11} = \text{key}, \quad s_{12} = \text{counter},
+\quad s_{13..15} = \text{nonce}.
+\]
+A copy of this initial state is retained for feed-forward.
+
+\subsection{The round function}
+\paragraph{Layer 1 --- ARX mixing (nonlinear).} For word $i$ at $(r,c)$, direction
+$\mathrm{dir} \in \{0,1\}$ alternates every round:
+\[
+\mathrm{dir}=0: \ n_1{=}(r,c{+}1),\ n_2{=}(r{+}1,c),\ n_3{=}(r{+}1,c{+}1)
+\quad
+\mathrm{dir}=1: \ n_1{=}(r,c{-}1),\ n_2{=}(r{-}1,c),\ n_3{=}(r{-}1,c{-}1)
+\]
+\begin{align*}
+a &= s_{n_1} + s_{n_2} + \mathrm{rc}_r \\
+b &= (a \lll 16) + s_{n_3} \\
+c' &= (b \oplus s_i) \lll 12 \\
+d &= (c' + s_{n_1}) \lll 8 \\
+t_i &= (d + s_{n_2}) \lll 7
+\end{align*}
+
+\paragraph{Layer 2 --- wide XOR diffusion (linear).}
+\[
+u_i \;=\; t_i \;\oplus\!\!\bigoplus_{c_2 \neq c} (t_{(r,c_2)} \lll 3(c_2{+}1))
+\;\;\oplus\!\!\bigoplus_{r_2 \neq r} (t_{(r_2,c)} \lll 5(r_2{+}1))
+\]
+
+\paragraph{Layer 3 --- explicit permutation.}
+\[
+s_{(r,c)} \;\leftarrow\; u_{(r,\,(c+r) \bmod 4)}
+\]
+A bijection on the 16 words.
+
+\subsection{Round constants}
+\[
+\mathrm{rc}_r = \big(i \cdot \mu_r + \mu_r\big) \lll (7r \bmod 32), \qquad
+\mu_r \in \{\texttt{0x9E3779B9}, \texttt{0x85EBCA77}, \texttt{0xC2B2AE3D}, \texttt{0x27D4EB2F}\}
+\]
+
+\subsection{Feed-forward and output}
+After $R$ rounds (default $R=6$; \S\ref{sec:rounds}):
+\[
+\mathrm{out}_i = s_i^{(R)} + s_i^{(0)} \pmod{2^{32}}
+\]
+The construction above is fully and explicitly specified; the reference implementation in
+Appendix~\ref{app:code} implements every layer described here in full.
+
+\section{Empirical Evaluation}\label{sec:empirical}
+All figures are directly reproducible from the reference implementation in
+Appendix~\ref{app:code}.
+
+\subsection{Differential saturation}
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lccccccccccc@{}}
+\toprule
+Round & 0 & 1 & 2 & 3 & 4 & 5 & 6 & 7 & 8 & 9 & 10 \\
+\midrule
+Mean bits (of 512) & 1 & 79 & 256 & 256 & 256 & 256 & 256 & 256 & 256 & 256 & 256 \\
+Active words (of 16) & 1.0 & 12.0 & 16.0 & 16.0 & 16.0 & 16.0 & 16.0 & 16.0 & 16.0 & 16.0 & 16.0 \\
+\bottomrule
+\end{tabular}
+\caption{Differential saturation, 20{,}000 random single-bit-difference trials. A second
+pass at 2{,}000{,}000 trials gave the same round-2 saturation with tighter convergence
+(49.998--50.003\% across rounds 2--6).}
+\label{tab:avalanche}
+\end{table}
+
+\subsection{Output bit bias}
+Across 100{,}000 randomly keyed blocks at 10 rounds, the worst single-bit deviation from
+50\% was $0.484\%$, within the $\sim\!0.949\%$ statistical noise floor at this sample size.
+
+\subsection{Throughput}
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+Rounds & 2 & 3 & 4 & 5 & 6 & 7 & 8 & 10 & 12 \\
+\midrule
+MB/s & 185.43 & 121.95 & 93.00 & 73.61 & 61.70 & 52.52 & 45.70 & 36.79 & 31.35 \\
+\bottomrule
+\end{tabular}
+\caption{Single-threaded throughput vs.\ round count.}
+\label{tab:throughput}
+\end{table}
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+CPU & Intel(R) Xeon(R) Processor @ 2.10GHz, 1 vCPU (cloud sandbox environment) \\
+Compiler & g++ (Ubuntu 13.3.0-6ubuntu2$\sim$24.04.1) \\
+Flags & \texttt{-O2 -std=c++17 -Wall} (no \texttt{-O3}, no \texttt{-march=native}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Reported as an order-of-magnitude reference, not a definitive performance claim: a
+single-vCPU cloud sandbox is not a dedicated benchmarking machine.
+
+\subsection{Round count}\label{sec:rounds}
+Saturation is reached at round 2. Following the standard $2$--$3\times$ margin heuristic
+(the same reasoning behind ChaCha20's 20 rounds against its own $\sim\!4$-round
+saturation), we adopt $R=6$ as the default.
+
+\subsection{Related-key behavior}
+Over 5{,}000 trials at 10 rounds, single-bit-flip related keys produced mean Hamming
+distance $255.88$ (min $215$) versus $255.71$ (min $211$) for independent keys, out of 512
+bits (ideal 256). No gap detected under this basic test (mean/minimum Hamming distance
+only, not a structured related-key differential search).
+
+\subsection{AVX2 vectorization}\label{sec:avx2}
+We implemented and verified an AVX2 version processing 8 blocks in parallel (the standard
+horizontal-SIMD approach used by fast ChaCha implementations, not intra-block
+vectorization). The permutation layer requires no cross-lane shuffling at all, since it
+only ever rearranges which of the 16 registers holds which word.
+
+\textbf{Correctness:} verified bit-identical to the scalar reference across 160{,}000
+random trials (round counts 1--12) plus targeted edge cases (counter wraparound at the
+$2^{32}$ boundary, zero rounds, all-zero and all-ones key/nonce). Zero mismatches.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Rounds & 2 & 4 & 6 & 8 & 10 & 12 \\
+\midrule
+Scalar (\texttt{-O2}) MB/s & 175.58 & 87.16 & 60.35 & 44.37 & 33.66 & 27.78 \\
+AVX2 (\texttt{-O2}) MB/s & 846.48 & 468.88 & 326.38 & 237.68 & 178.52 & 143.76 \\
+Speedup & 4.82x & 5.38x & 5.41x & 5.36x & 5.30x & 5.17x \\
+\bottomrule
+\end{tabular}
+\caption{Scalar vs.\ AVX2 throughput (same hardware as Table~\ref{tab:throughput}).
+A second configuration at \texttt{-O3} gave 5.94x--6.99x speedup across the same round
+range. Theoretical maximum for 8-wide AVX2 is 8x.}
+\label{tab:avx2}
+\end{table}
+
+\section{Algebraic Analysis of the Linear Diffusion Layer}\label{sec:branch}
+
+The branch number of a linear diffusion layer -- the minimum, over all nonzero input
+differences, of (active input words) + (active output words) -- is a standard measure of
+guaranteed worst-case diffusion. We compute this exactly for RANU's Layer 2 in isolation.
+
+\subsection{Method}
+For a support set $S$, we compute the structural footprint and classify each reachable
+output position by how many words in $S$ contribute to it. A position with exactly one
+contributor is forced active (an invertible rotation of one free variable is never zero).
+A position with two or more contributors may be simultaneously cancellable; we construct
+the $\mathrm{GF}(2)$ constraint system requiring this and solve via Gaussian elimination,
+with a greedy relaxation where the full system is unsatisfiable. Every candidate is
+independently verified by direct simulation.
+
+\subsection{Results}
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+$k$ & Configurations & Coverage & Minimum weight & Beaten? \\
+\midrule
+1 & 16 & exact & 8 & --- \\
+2 & 120 & exhaustive & 8 & 0 / 120 \\
+3 & 560 & exhaustive & 8 & 0 / 560 \\
+4 & 1{,}820 & exhaustive & 8 & 0 / 1{,}820 \\
+\bottomrule
+\end{tabular}
+\caption{Branch weight of Layer 2 in isolation, $k=1..4$, 2{,}516 configurations total.}
+\label{tab:branch}
+\end{table}
+
+Separately, we confirmed the layer's $512\times512$ $\mathrm{GF}(2)$ matrix has full rank
+(512): the layer is a bijection, and no nonzero difference can vanish passing through it.
+
+\subsection{The cancellation mechanism}
+For $k=1$, a single active word deterministically activates exactly 7 output words,
+giving weight $1+7=8$. For $k=2$, the minimum is tied, achieved when both active words are
+\texttt{0xFFFFFFFF}: rotation of an all-ones word is a fixed point, so two active all-ones
+words cancel at every position they jointly reach. This does not generalize cleanly to
+$k=3$ (a position reached by all three XORs three copies together, which is
+\texttt{0xFFFFFFFF} again, not zero), yet exhaustive search found alternative
+constructions tying the same weight at $k=3,4$.
+
+\subsection{This does not survive the nonlinear layer}
+We propagated the exact minimal-weight difference above through the complete round (ARX,
+diffusion, and permutation together). It reached full saturation (16/16 active words) at
+round 2 -- the same round as a random difference. Modular addition does not share XOR's
+all-ones fixed point, so this specific algebraic structure is destroyed immediately.
+This demonstrates that \emph{this specific} low-weight difference creates no practical
+advantage across rounds; it says nothing about other, more carefully chosen trails, which
+\S\ref{sec:trailsearch} and \S\ref{sec:smt} address directly.
+
+\section{A Verified Model of Addition's Differential Probability}\label{sec:dpmodel}
+
+Everything in this section is methodology: a tool, built and verified, that
+\S\ref{sec:trailsearch} and \S\ref{sec:smt} then use. On its own it says nothing about
+RANU's security.
+
+\subsection{Derivation}
+For $z = x+y \bmod 2^N$ and $x'=x\oplus\alpha,\, y'=y\oplus\beta,\, z'=x'+y'$, we want
+$\mathrm{DP}(\alpha,\beta\to\gamma) = \Pr[z\oplus z' = \gamma]$ over uniform $(x,y)$. Rather
+than reuse a recited closed form, we derived this from the definition of binary addition:
+track the joint distribution of (carry, carry$'$) as a 4-state system, processed bit by
+bit from LSB to MSB, averaging over the four equally-likely local bit choices at each
+position and keeping only those consistent with the required $\gamma$ bit. We also derived
+a much faster closed-form enumerator (cost $w$ at bit $i \le N-2$ when the three input
+bits do not all agree, probability $2^{-w}$), and a variant for addition of a known
+constant (round-constant addition).
+
+\subsection{Verification}
+The carry-pair automaton was checked against brute force exhaustively at $N=8$: all
+65{,}536 $(\alpha,\beta)$ pairs for general addition and all 65{,}536
+$(\alpha,\text{constant})$ pairs for constant addition, 3.3 million and 595{,}200
+nonzero-probability $(\gamma, \text{probability})$ facts respectively, zero mismatches.
+The closed-form enumerator was checked against the automaton exhaustively at $N=8$ (3.3
+million facts) and against thousands of dense and sparse cases at $N=32$, zero mismatches.
+
+\section{Differential Trail Search}\label{sec:trailsearch}
+
+Using the verified model above, we built a bounded beam search for differential
+characteristics through the full round -- not an isolated addition.
+
+\subsection{Method}
+Differences propagate through XOR, rotation, the diffusion layer, and the permutation
+deterministically (these are linear, so applying them to a difference is exact). The five
+modular additions per word are the only probabilistic steps; at each one, candidate output
+differences are enumerated exactly via the verified model, best $K$ kept. A word's
+five-addition chain is searched with a per-step beam $W$; the sixteen words are combined
+with a per-round beam $B_{\text{round}}$; rounds are chained with a global beam
+$B_{\text{global}}$.
+
+\textbf{Two reported quantities are different and must not be conflated.} ``MAX'' mode
+tracks a single characteristic. ``SUM'' mode merges probabilities of distinct paths
+reaching the same local difference, estimating the \emph{aggregate differential
+probability} -- the quantity that matters for a real attack, and normally larger than any
+single characteristic's probability. We report SUM-mode results below and name them as
+such throughout.
+
+\subsection{Empirical validation}
+Before trusting search output, we compared predicted round-1 probabilities against direct
+measurement on the real cipher (millions of random states). Predicted values were
+consistently at or below what was observed (e.g.\ predicted $2^{-8.4}$ vs.\ empirical
+$2^{-6.2}$) -- expected, since a beam-bounded search undercounts some paths to a given
+difference, meaning the reported numbers are a floor on the truth, not a ceiling.
+
+\subsection{Results}
+Best SUM-mode trail found, 5 single-bit starting differences, $K{=}16, W{=}16,
+B_{\text{round}}{=}32, B_{\text{global}}{=}32$:
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Round & Best found (range across 5 starts) \\
+\midrule
+1 & $2^{-8.3}$ \\
+2 & $2^{-276}$ to $2^{-367}$ \\
+3 & $2^{-1508}$ to $2^{-1621}$ \\
+4 & $2^{-2686}$ to $2^{-2803}$ \\
+\bottomrule
+\end{tabular}
+\caption{Best SUM-mode (aggregate-probability estimate) trail found per round. Search
+evidence, not a proof -- a wider or exact search could find something better.}
+\label{tab:trail}
+\end{table}
+Even allowing generously for the known under-counting, these probabilities are so far past
+any exploitable threshold by round 2 that no usable trail was found within this search.
+We state this as a search result: absence of a found trail within a disclosed budget, not
+absence of one.
+
+\section{Partial Bounds via SMT}\label{sec:smt}
+
+The results above are search evidence. This section reports what we were able to
+\emph{prove}, using Z3, over a strictly smaller scope.
+
+\subsection{Model and a disclosed, sound simplification}
+We encoded the verified closed-form validity/weight rule (\S\ref{sec:dpmodel}) into Z3's
+bitvector theory, and verified the encoding against the trusted tool on 60 random cases
+(all matched exactly) before using it for anything new. We then built a full-round
+symbolic model: all 16 words, with four of the five additions per word weighted by the
+verified rule. The fifth (the round-constant addition) is modeled using Z3's native
+bitvector addition on a fresh free value variable, with weight cost \emph{zero}. This is a
+deliberate, disclosed simplification, sound in the safe direction: it gives the attacker a
+free pass on that one step, so any bound proved this way is a true lower bound on the real
+minimum weight, never an overstatement of security.
+
+A query asks: does a trail exist over $R$ rounds with total weight $\le W$? SAT returns an
+extractable trail; UNSAT is a proof that no such trail exists; a solver timeout proves
+nothing and is reported as exactly that.
+
+\subsection{Results}
+An existential (free, only-constrained-nonzero) starting difference timed out immediately,
+even at round 1 -- reported as inconclusive. Fixed to one specific starting difference
+(word 12, bit 31, matching \S\ref{sec:trailsearch}):
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Round 1: proven exact.} No single-characteristic trail below weight 11
+    exists; a weight-11 trail exists. Both directions proven.
+  \item \textbf{Round 2: proven partial.} No single-characteristic trail below weight 17
+    exists. The exact minimum above 17 was not established (probing at weight $\le 32$
+    timed out).
+\end{itemize}
+
+\subsection{Why this differs from Table~\ref{tab:trail}, and why that is not a contradiction}
+For the same starting point, SAT's round-1 proven minimum (weight 11, probability
+$2^{-11}$) corresponds to a \emph{lower} probability than \S\ref{sec:trailsearch}'s
+SUM-mode estimate ($2^{-8.3}$). These answer different questions: SAT proves the best
+\emph{single characteristic}; SUM-mode search estimates the \emph{aggregate} probability
+across many characteristics reaching the same difference, which standard differential
+cryptanalysis expects to exceed any single characteristic's probability. Both figures are
+correct; a reader must be told which is which, which is why we restate it here explicitly.
+
+\section{Linear Correlation Analysis}\label{sec:linear}
+
+The preceding sections concern differences. This section applies the same
+derive-then-verify discipline to linear correlation. It is more preliminary: it contains
+verified tools, a one-word validation, and a direct measurement of two mask pairs for one
+round.
+
+\subsection{A verified correlation model for addition}
+For $z = x + y \bmod 2^N$ and masks $(\Gamma_x,\Gamma_y,\Gamma_z)$ let
+$f(x,y) = \Gamma_x\!\cdot x \oplus \Gamma_y\!\cdot y \oplus \Gamma_z\!\cdot z$ (inner products
+over $\mathrm{GF}(2)$) and $C = 2^{-2N}\sum_{x,y}(-1)^{f(x,y)}$. An exact theory for this
+quantity exists~\cite{wallen2003}; as with the differential model, we derived our own and
+verified it before use. Writing $z_i = x_i\oplus y_i\oplus c_i$ with carry
+$c_{i+1}=\mathrm{maj}(x_i,y_i,c_i)$, $c_0=0$, we process bits from LSB to MSB, tracking the
+carry as a two-state system and accumulating signed partial sums $A_i(c)$:
+\[
+A_{i+1}(c') = \sum_{x_i,y_i}\ \sum_{c:\,\mathrm{maj}(x_i,y_i,c)=c'} A_i(c)\,
+(-1)^{\Gamma_{x,i}x_i\,\oplus\,\Gamma_{y,i}y_i\,\oplus\,\Gamma_{z,i}(x_i\oplus y_i\oplus c)},
+\]
+with $A_0(0)=1$, $A_0(1)=0$ and $C = 2^{-2N}\big(A_N(0)+A_N(1)\big)$. For addition of a known
+constant (the round-constant step) the recursion sums over $x_i$ alone and has no $\Gamma_y$.
+
+\textbf{Verification.} Against brute force over all $(x,y)$: every one of the
+$64^3 = 262{,}144$ mask triples at $N=6$; $40{,}960$ $(\Gamma_x,\Gamma_z,\text{constant})$
+cases at $N=6$ for the constant variant; and 500 random cases of each variant at $N=8$. Zero
+mismatches. A Python port was cross-checked against the C++ implementation on 60 random
+$N=32$ cases.
+
+\subsection{Exact backward propagation through the linear layers}
+XOR, rotation, the diffusion layer and the permutation are $\mathrm{GF}(2)$-linear, so a mask
+propagates backward through them exactly and without loss: for $y = Mx$,
+$\Gamma_y\!\cdot y = (M^{\top}\Gamma_y)\!\cdot x$. We compute this backward map for the
+diffusion and permutation layers directly from their definitions and checked it on 4{,}000
+random (mask, input) pairs; $\Gamma_{\mathrm{out}}\!\cdot s_{\mathrm{out}} = \Gamma_t\!\cdot t$
+held in every case.
+
+\subsection{One word: bookkeeping, and an unexplained gap}
+Within the ARX layer only additions lose correlation. Working backward from a mask on $t_i$
+through the five additions, we search for the best input-mask pair at each addition from a
+bounded candidate pool (the zero mask, all 32 single-bit masks, and all 31 adjacent-bit pairs;
+every pair from the pool is evaluated exactly with the verified model). Two inputs of each
+word, $s[n_1]$ and $s[n_2]$, are used twice; their external mask is the XOR of the masks
+assigned at both uses. The predicted correlation is the product of the per-addition
+correlations (piling-up~\cite{matsui1993}).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Output mask $\Gamma_t$ & Predicted & Measured \\
+\midrule
+\texttt{0x00000001} & $+0.0333$ & $+0.0836$ \\
+\texttt{0x80000000} & $+0.0584$ & $+0.1089$ \\
+\texttt{0x00000007} & $+0.0271$ & $+0.0401$ \\
+\texttt{0x00010001} & $-0.000001$ & $-0.0003$ \\
+\bottomrule
+\end{tabular}
+\caption{One word (word 0, round 0): single-trail predicted correlation versus correlation
+measured on the real cipher (4M samples; sampling noise about $\pm0.0015$).}
+\label{tab:linword}
+\end{table}
+
+In the three clearly nonzero cases the measured correlation has the same sign as predicted
+and is 1.5--2.5 times larger, far above the noise. This is good evidence that the mask
+bookkeeping is right (incorrect bookkeeping would give a measured value near zero). It does
+\emph{not} explain the magnitude gap. Two standard explanations are (H1) the reused inputs break
+the independence that piling-up assumes, and (H2) the linear-hull effect: other
+intermediate-mask trails with the same endpoint masks also contribute, so the true correlation
+is a signed sum over trails rather than one trail's product. We attempted to isolate H1 by
+forcing the second use of each reused input to the zero mask. That test is invalid: an addition
+whose second operand is unmasked and whose output mask is nonzero has identically zero
+correlation, so the test can never yield a nonzero prediction. We therefore report the gap as
+\emph{unexplained}, and treat single-trail products as estimates of unknown tightness, not as
+bounds.
+
+\subsection{One round, two measured targets}
+We combine the sixteen per-word searches (the diffusion layer's exact backward map supplies
+each word's target mask; masks touching the same input word are XORed across words) and then
+measure the resulting (input mask, output mask) pair's correlation directly on the real round
+function. This measurement does not depend on the model: the model only proposes the pair.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Output mask & Single-trail product & Measured & Noise floor \\
+\midrule
+word 12, bit 31 & $7.33\times10^{-10}$ & $-2.91\times10^{-5}$ ($8\times10^{8}$ samples) & $1.06\times10^{-4}$ \\
+word 0, bit 0 & $5.96\times10^{-10}$ & $-5.82\times10^{-5}$ ($4\times10^{8}$ samples) & $1.50\times10^{-4}$ \\
+\bottomrule
+\end{tabular}
+\caption{Round-1 linear measurements. Noise floor is $3/\sqrt{N}$.}
+\label{tab:linround}
+\end{table}
+
+Both measurements lie below their noise floor. For the first target the sign changed between a
+$5\times10^{7}$-sample run ($+2.5\times10^{-5}$) and the $8\times10^{8}$-sample run, as
+expected for a true value near zero. We read this as: \emph{no correlation detected for these
+two mask pairs down to roughly $10^{-4}$}. It says nothing about other mask pairs. Only two
+spot checks were made, for one round, with no systematic search of the mask space, and given
+the gap above the single-trail products ($\sim\!10^{-9}$) are neither bounds nor estimates of
+the true correlation.
+
+\section{Statistical Testing}\label{sec:stats}
+
+\subsection{PractRand}
+Using an unmodified build of PractRand~\cite{practrand} fed directly from the reference
+implementation (cross-verified byte-for-byte against a direct call to \texttt{ranu\_block}
+before use), 6-round output reached \textbf{4GB with zero anomalies} across an escalating
+battery before the test process was lost to an environment constraint, not a finding. We
+report this as a first data point: real thoroughness for a cipher intended for serious use
+historically means substantially more than 4GB.
+
+\subsection{NIST SP 800-22}
+We ran the standard statistical test suite~\cite{nist80022} against 6-round output: 20
+sequences of $10^6$ bits each, all 15 tests in the battery. \textbf{Every test passed} the
+standard proportion threshold (18/20 minimum for most tests; the closest results were
+exactly at the 18/20 boundary on the Rank and Linear Complexity tests). $p$-values were
+distributed across the expected range with no clustering. We report the sequence count
+honestly: 20, a modest, complete run, not the larger sweep we had originally planned and
+were unable to complete within this session's compute budget.
+
+\section{Limitations and Open Problems}\label{sec:limitations}
+We list these explicitly and consider none of them minor. \textbf{None of the analysis in
+this paper has been independently verified.}
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{No closed-form bound over the full six-round construction.} This remains
+    the central open problem. \S\ref{sec:smt}'s proven results cover two rounds, one
+    starting difference, and the single-characteristic quantity only.
+  \item \textbf{No bound covering all starting differences.} The existential (free-start)
+    SMT formulation -- the only form of a genuinely universal statement -- timed out
+    immediately.
+  \item \textbf{Linear analysis is preliminary.} One round, two single-bit mask pairs
+    measured directly, no systematic search of the mask space, no multi-round result, no
+    bound. Single-trail correlation estimates fell below measured values in every nonzero
+    case checked (\S\ref{sec:linear}), for reasons we have not established.
+  \item \textbf{Branch number verified only through $k=4$.}
+  \item \textbf{The related-key check is basic} (mean/minimum Hamming distance only).
+  \item \textbf{Statistical testing is real but modest in scale} (4GB PractRand, 20
+    NIST STS sequences) -- a first data point, not a thorough evaluation.
+  \item \textbf{No independent cryptanalysis of any kind.} This construction has existed
+    for weeks, not years, and has been evaluated only by its own designer.
+\end{itemize}
+
+\section{Future Work}\label{sec:future}
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{A systematic linear trail search} over the mask space and several rounds;
+    a fast exact enumerator for the linear model (the analogue of the differential closed
+    form); resolving the predicted-versus-measured gap (input-reuse dependence versus the
+    linear-hull effect); and an SMT formulation of the linear problem.
+  \item \textbf{A genuine closed-form Long-Trail-style bound}, combining a proven
+    multi-round active-word argument (extending \S\ref{sec:branch}) with a proven,
+    universal (not case-by-case) bound on addition's best differential and linear
+    probability.
+  \item \textbf{Extending the SMT results}: more rounds, more starting points, and
+    revisiting the existential formulation with a decomposed or hinted query strategy.
+  \item \textbf{Larger-scale statistical testing} -- PractRand well beyond 4GB, NIST STS
+    at the originally-planned scale.
+  \item \textbf{A round-constant-linked diffusion layer} and a \textbf{search for a higher
+    branch number}, both using the exact verification methodology of \S\ref{sec:branch}.
+\end{itemize}
+
+\section{Code Availability and Reproducibility}\label{sec:code}
+All code is available at \texttt{\repourl} (MIT licence): the reference and AVX2
+implementations; the differential, SMT and linear tools; the keystream generator used for the
+statistical suites; and \texttt{scripts/verify\_all.sh}, which rebuilds into a temporary
+directory and re-runs every fast verification (about one minute). The longer experiments (the
+SMT proofs and the multi-hundred-million-sample linear measurements) are listed with exact
+commands in the repository README. PractRand and NIST STS are third-party and are not
+included; the exact sources used are cited. Results were produced on the hardware and toolchain
+listed in \S\ref{sec:empirical}.
+
+\section{Conclusion}
+RANU is a working, tested, but explicitly experimental construction. This paper reports the
+design and a body of analysis whose pieces we have tried to classify precisely: \emph{proven}
+(the linear layer's branch number and bijectivity; the exactness of our differential and linear
+models at small word sizes), \emph{proven in a narrow scope} (single-characteristic weight
+bounds for one starting difference over two rounds), \emph{search or measurement evidence}
+(differential trail search, two directly measured linear mask pairs, NIST SP~800-22, PractRand),
+and \emph{open} (a closed-form bound for the full construction, systematic linear analysis,
+other attack families). Each tool was verified against exhaustive brute force before use, and
+one of our own attempted checks (\S\ref{sec:linear}) turned out to be invalid and is reported as
+such. \textbf{None of this constitutes a proof of security for the full construction, and none
+of it has been independently checked. RANU must not be used to protect real data.} We release
+the design, the analysis code and a one-command verification script, and invite cryptanalysis;
+any weakness found will be a useful result.
+
+\bibliographystyle{plain}
+\begin{thebibliography}{9}
+
+\bibitem{bernstein2008chacha}
+D.~J. Bernstein. ChaCha, a variant of Salsa20. \emph{Workshop Record of SASC}, 2008.
+
+\bibitem{daemen2002aes}
+J.~Daemen and V.~Rijmen. \emph{The Design of Rijndael: AES --- The Advanced Encryption
+Standard}. Springer, 2002.
+
+\bibitem{sparx2016}
+D.~Dinu, L.~Perrin, A.~Udovenko, V.~Velichkov, J.~Vesely, and G.~Leander. Design
+Strategies for ARX with Provable Bounds: Sparx and LAX. \emph{ASIACRYPT 2016};
+IACR ePrint 2016/984.
+
+\bibitem{sparkle2020}
+C.~Beierle, A.~Biryukov, L.~Cardoso~dos Santos, J.~Großschädl, L.~Perrin,
+A.~Udovenko, V.~Velichkov, and Q.~Wang. Schwaemm and Esch: Lightweight Authenticated
+Encryption and Hashing using the Sparkle Permutation Family. NIST Lightweight
+Cryptography submission, 2020.
+
+\bibitem{lipmaa2001}
+H.~Lipmaa and S.~Moriai. Efficient Algorithms for Computing Differential Properties of
+Addition. \emph{FSE 2001}.
+
+\bibitem{speck-simon}
+R.~Beaulieu, D.~Shors, J.~Smith, S.~Treatman-Clark, B.~Weeks, and L.~Wingers. The Simon
+and Speck Families of Lightweight Block Ciphers. IACR ePrint 2013/404.
+
+\bibitem{blake2}
+J.-P. Aumasson, S.~Neves, Z.~Wilcox-O'Hearn, and C.~Winnerlein. BLAKE2: Simpler,
+Smaller, Fast as MD5. \emph{ACNS 2013}.
+
+\bibitem{skein}
+N.~Ferguson, S.~Lucks, B.~Schneier, D.~Whiting, M.~Bellare, T.~Kohno, J.~Callas, and
+J.~Walker. The Skein Hash Function Family. NIST SHA-3 submission, 2010.
+
+\bibitem{practrand}
+C.~Doty-Humphrey. PractRand, version 0.96. \url{https://github.com/jimmckeeth/PractRand}
+(unmodified mirror of the upstream release).
+
+\bibitem{nist80022}
+A.~Rukhin et al. A Statistical Test Suite for Random and Pseudorandom Number Generators
+for Cryptographic Applications. \emph{NIST Special Publication 800-22 Rev.\ 1a}, 2010.
+
+\bibitem{z3}
+L.~de Moura and N.~Bjørner. Z3: An Efficient SMT Solver. \emph{TACAS 2008}.
+
+\bibitem{wallen2003}
+J.~Wall\'en. Linear Approximations of Addition Modulo $2^n$. \emph{FSE 2003}, LNCS 2887.
+
+\bibitem{matsui1993}
+M.~Matsui. Linear Cryptanalysis Method for DES Cipher. \emph{EUROCRYPT 1993}.
+
+\end{thebibliography}
+
+\appendix
+\section{Reference Implementation}\label{app:code}
+The complete reference implementation, exactly as used to produce every figure in this
+paper. No omitted code, no placeholder comments.
+
+\lstinputlisting[style=cpp]{ranu_core.h}
+
+\end{document}
