@@ -1,5 +1,8 @@
 # RANU - Manas A.H. Sonar (manassonar0705@gmail.com)
 
+**Preprint:** [10.5281/zenodo.25174211](https://doi.org/10.5281/zenodo.25174211)
+
+
 **An experimental ARX stream cipher with wide word-level diffusion — and the verified analysis
 toolkit built to study it.**
 
